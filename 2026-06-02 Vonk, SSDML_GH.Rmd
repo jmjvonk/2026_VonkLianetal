@@ -1,0 +1,1235 @@
+---
+title: "Jet M.J. Vonk: analysis SSMD-L"
+date: "Jan 30 2026 (last update)"
+---
+
+#note: all paths + PIDN numbers have been redacted prior to GitHub posting for confidentiality 
+
+```{r}
+library(foreign)
+library(caret)
+library(MASS)
+library(haven)
+library(pROC)
+library(car)         
+library(emmeans)     
+library(ggplot2)
+library(GGally)
+library(ranger)
+library(xgboost)
+library(e1071)
+library(kernlab)
+library(scales)
+library(readxl)
+library(lubridate)
+library(MatchIt)
+library(optmatch)
+library(ggsignif)
+library(dplyr) 
+library(conflicted)
+library(writexl)
+library(furniture)
+library(tidyr)
+library(nlme)
+library(Hmisc)
+
+
+conflict_prefer("select", "dplyr")
+conflict_prefer("filter", "dplyr")
+conflict_prefer("mutate", "dplyr")
+conflict_prefer("summarise", "dplyr")
+conflict_prefer("slice", "dplyr")
+```
+
+#call on R version
+```{r}
+R.version.string
+```
+
+
+#import files and combine into one dataframe
+```{r}
+# Define file paths
+file_controls <- ""
+file_nfvppa   <- ""
+file_lvppa    <- ""
+
+# Read the files
+df_controls <- read_excel(file_controls) %>%
+  mutate(Dx = "Control")
+
+df_nfvppa <- read_excel(file_nfvppa) %>%
+  mutate(Dx = "nfvPPA")
+
+df_lvppa <- read_excel(file_lvppa) %>%
+  mutate(Dx = "lvPPA")
+
+# Combine all into one dataframe
+df_combined <- bind_rows(df_controls, df_nfvppa, df_lvppa)
+
+#rename PIDN column
+df_combined <- df_combined %>%
+  rename(PIDN = PID)
+
+# check result
+str(df_combined)
+table(df_combined$Dx)
+
+
+```
+
+```{r}
+lava_data <- read_excel("")
+```
+
+#merge in demographics
+```{r}
+# Step 1: Standardize date formats
+df_combined <- df_combined %>%
+  mutate(date_std = ymd(date))  # Converts to Date format
+
+lava_data <- lava_data %>%
+  mutate(DCDate_std = ymd(DCDate))  # Already in 'YYYY-MM-DD', so this just ensures proper Date class
+
+# Step 2: Create unique keys for merge
+df_combined <- df_combined %>%
+  mutate(ID_merge = paste0(PIDN, "_", date_std))
+
+lava_data <- lava_data %>%
+  mutate(ID_merge = paste0(PIDN, "_", DCDate_std))
+
+# Step 3: Merge and keep only several columns from lava_data
+# Select only the variables of interest from lava_data
+lava_subset <- lava_data %>%
+  dplyr::select(
+    ID_merge, DCDate_std,
+    `Age at Speech Sample`, Hand, `Hand (Labeled)`, Sex, `Sex (Labeled)`,
+    Education, Ethnicity, `Ethnicity (Labeled)`,
+    `Race (Simplified)`, `Race (Simplified) (Labeled)`,
+    MMSETot, `CDR Global`, `CDR Box`,
+    `Motor Speech Evaluation Speech Apraxia Rating`,
+    `Motor Speech Evaluation Dysarthria Rating`
+  )
+
+df_merged <- left_join(df_combined, lava_subset, by = "ID_merge")
+
+# Step 4: Identify unmatched PIDNs
+unmatched <- df_merged %>%
+  filter(is.na(DCDate_std)) %>%
+  distinct(PIDN)
+
+# View or print unmatched PIDNs
+print(unmatched)
+
+rm(list = setdiff(ls(), "df_merged"))
+```
+
+#merge in time it takes to complete grandfather reading
+```{r}
+reading_time <- read_excel("")
+
+reading_time <- reading_time %>%
+  rename(ID_merge = HELPERID)
+
+# Prepare the reading_time subset
+reading_subset <- reading_time %>%
+  select(ID_merge, Grandfather_Duration = `Grandfather Segmentation Total Duration`)
+
+# Merge into df_merged by ID_merge
+df_merged <- df_merged %>%
+  left_join(reading_subset, by = "ID_merge")
+
+#how many people have Grandfather_Duration? answer: everyone
+sum(!is.na(df_merged$Grandfather_Duration))
+sum(is.na(df_merged$Grandfather_Duration))
+```
+
+
+#select first visit per PIDN
+```{r}
+df_merged %>%
+  count(PIDN) %>%
+  filter(n > 1) %>%
+  summarise(total_duplicates = n())
+
+df_merged %>%
+  count(PIDN, Dx) %>%        # Count how many times each PIDN appears in each Dx group
+  filter(n > 1) %>%          # Keep only duplicated PIDNs
+  count(Dx, name = "n_duplicates")  # Count how many duplicated PIDNs per Dx
+
+
+# Keep only the first visit per PIDN (earliest date)
+df_merged <- df_merged %>%
+  arrange(PIDN, date) %>%
+  group_by(PIDN) %>%
+  slice(1) %>%
+  ungroup()
+```
+
+
+#remove PIDNs of those who speak too little to analyze
+```{r}
+df_merged <- df_merged[df_merged$total_words >= 44, ]
+
+#Count Dx
+table(df_merged$Dx)
+```
+
+#CDR scores should be 0 for Controls if missing
+```{r}
+df_merged <- df_merged %>%
+  mutate(
+    `CDR Global` = ifelse(Dx == "Control" & is.na(`CDR Global`), 0, `CDR Global`),
+    `CDR Box` = ifelse(Dx == "Control" & is.na(`CDR Box`), 0, `CDR Box`)
+  )
+```
+
+
+#MMSE should be 17 or more, CDR Box should be 9 or less.
+```{r}
+df_merged <- df_merged %>%
+  filter(MMSETot >= 17 | is.na(MMSETot)) %>%
+  filter(`CDR Box` <= 9 | is.na(`CDR Box`))
+
+#Count Dx
+table(df_merged$Dx)
+```
+
+#prep dataframe for MSE scores
+```{r}
+df_merged <- df_merged %>%
+  mutate(
+    `Motor Speech Evaluation Speech Apraxia Rating` = ifelse(
+      Dx == "Control" & is.na(`Motor Speech Evaluation Speech Apraxia Rating`),
+      0,
+      `Motor Speech Evaluation Speech Apraxia Rating`
+    ),
+    `Motor Speech Evaluation Dysarthria Rating` = ifelse(
+      Dx == "Control" & is.na(`Motor Speech Evaluation Dysarthria Rating`),
+      0,
+      `Motor Speech Evaluation Dysarthria Rating`
+    )
+  )
+
+df_merged <- df_merged %>%
+  rename(
+    MSEDR = `Motor Speech Evaluation Dysarthria Rating`,
+    MSEAOSR = `Motor Speech Evaluation Speech Apraxia Rating`
+  )
+
+```
+
+#merge in missing AOS/dysarthria scores
+```{r}
+aos_data <- read_excel("")
+
+# Step 1: Rename aos_data columns and ensure PIDN is character
+aos_data_renamed <- aos_data %>%
+  mutate(PIDN = as.character(PIDN)) %>%
+  rename(
+    MSEAOSR_new = `Apraxia Score`,
+    MSEDR_new   = `Dysarthria Score`
+  )
+
+# Step 2: Join and overwrite the columns in df_merged
+df_merged <- df_merged %>%
+  mutate(PIDN = as.character(PIDN)) %>%
+  left_join(aos_data_renamed, by = "PIDN") %>%
+  mutate(
+    MSEAOSR = coalesce(MSEAOSR_new, MSEAOSR),
+    MSEDR   = coalesce(MSEDR_new, MSEDR)
+  ) %>%
+  select(-MSEAOSR_new, -MSEDR_new)  # Remove temporary columns
+
+```
+
+
+
+#Remove nfvPPA with NA or 0 on AOS rating
+```{r}
+df_merged <- df_merged %>%
+  filter(!(Dx == "nfvPPA" & (is.na(MSEAOSR) | MSEAOSR == 0 & MSEDR == 0)))
+
+#Count Dx
+table(df_merged$Dx)
+```
+
+#how many nfvPPA are still missing AOS or DR scores? Answer: zero
+```{r}
+df_merged %>%
+  filter(Dx == "nfvPPA" & (is.na(MSEAOSR) | is.na(MSEDR))) %>%
+  nrow()
+```
+
+#compute a combined severity score, handle missing values accordingly
+```{r}
+# Rescale MMSETot: reverse-scored so that higher impairment = lower value
+df_merged <- df_merged %>%
+  mutate(
+    scaled_MMSE = 1 - ((MMSETot - 17) / (30 - 17)),
+    scaled_CDRbox = (`CDR Box` - 0) / (9 - 0)
+  )
+
+# Compute severity as the mean of scaled MMSE and CDRbox
+df_merged <- df_merged %>%
+  mutate(
+    severity = rowMeans(cbind(scaled_MMSE, scaled_CDRbox), na.rm = TRUE)
+  )
+
+# If severity is still NA, fall back on available scores
+df_merged <- df_merged %>%
+  mutate(
+    severity = ifelse(is.na(severity) & !is.na(scaled_CDRbox), scaled_CDRbox, severity),
+    severity = ifelse(is.na(severity) & !is.na(scaled_MMSE), scaled_MMSE, severity)
+  )
+```
+
+#how many missing severity
+```{r}
+sum(is.na(df_merged$severity))
+```
+
+#edit variable names
+```{r}
+# Rename variables in matched_with_controls
+df_merged <- df_merged %>%
+  rename(
+    Age = `Age at Speech Sample`,
+    CDRBox = `CDR Box`
+  )
+```
+
+
+#Export dataframe
+```{r}
+write.csv(df_merged, file = "", row.names = FALSE)
+```
+
+
+
+#match nfvPPA and lvPPA on Age, Education, CDR
+```{r}
+# Filter to only nfvPPA and lvPPA groups
+df_match <- df_merged %>%
+  filter(Dx %in% c("nfvPPA", "lvPPA")) 
+
+# Create binary grouping variable for MatchIt (lvPPA = 1, nfvPPA = 0)
+df_match <- df_match %>%
+  mutate(group = ifelse(Dx == "lvPPA", 1, 0))
+
+# Apply matching: retain all nfvPPA (group = 0), match lvPPA (group = 1) on severity
+set.seed(123)
+
+# Impute missing values in lvPPA only
+df_match <- df_match %>%
+  mutate(
+    Education_imp = ifelse(Dx == "lvPPA" & is.na(Education),
+                           mean(Education[Dx == "lvPPA"], na.rm = TRUE), Education),
+    MMSETot_imp = ifelse(Dx == "lvPPA" & is.na(MMSETot),
+                         mean(MMSETot[Dx == "lvPPA"], na.rm = TRUE), MMSETot),
+  )
+
+# Now impute remaining missing values in nfvPPA only (using previous *_imp as input)
+df_match <- df_match %>%
+  mutate(
+    Education_imp = ifelse(Dx == "nfvPPA" & is.na(Education),
+                           mean(Education[Dx == "nfvPPA"], na.rm = TRUE), Education_imp),
+    MMSETot_imp = ifelse(Dx == "nfvPPA" & is.na(MMSETot),
+                         mean(MMSETot[Dx == "nfvPPA"], na.rm = TRUE), MMSETot_imp),
+  )
+
+
+#Mahalanobis distance matching on actual variables
+match_result <- matchit(
+  Dx ~ Age + Education_imp + MMSETot_imp + CDRBox,
+  data = df_match,
+  method = "nearest",
+  distance = "mahalanobis",
+  caliper = c(MMSETot_imp = 1.2, CDRBox = 1.5),
+  ratio = 1
+)
+
+# Extract matched data
+matched_data <- match.data(match_result)
+
+# Confirm group counts
+table(matched_data$Dx)
+
+# Assign new variable Dx_matched for clarity
+matched_data <- matched_data %>%
+  mutate(Dx_matched = Dx)
+
+```
+
+#test difference in demographics between groups
+```{r}
+# t-test for Age at Speech Sample
+t_age <- t.test(Age ~ Dx, data = matched_data)
+print(t_age)
+
+# t-test for Education
+t_education <- t.test(Education ~ Dx, data = matched_data)
+print(t_education)
+
+# t-test for MMSE Total
+t_mmse <- t.test(MMSETot ~ Dx, data = matched_data)
+print(t_mmse)
+
+# t-test for CDR Box
+t_cdrbox <- t.test(CDRBox ~ Dx, data = matched_data)
+print(t_cdrbox)
+
+# t-test for severity
+t_severity <- t.test(severity ~ Dx, data = matched_data)
+print(t_severity)
+
+```
+
+#merge controls back into dataframe
+```{r}
+# Filter controls from df_merged
+controls <- df_merged %>%
+  filter(Dx == "Control")
+
+# Merge with matched_data
+matched_with_controls <- bind_rows(matched_data, controls)
+
+# Optional: Check resulting Dx distribution
+table(matched_with_controls$Dx)
+```
+
+
+#test if PPA groups differ from controls on Age or Education
+#controls differ from PPA groups, needs to be fixed (reduce controls?)
+```{r}
+# Make sure Dx is a factor
+matched_with_controls$Dx <- as.factor(matched_with_controls$Dx)
+
+# Filter out relevant groups
+control_data <- matched_with_controls[matched_with_controls$Dx == "Control", ]
+lvppa_data   <- matched_with_controls[matched_with_controls$Dx == "lvPPA", ]
+nfvppa_data  <- matched_with_controls[matched_with_controls$Dx == "nfvPPA", ]
+
+# T-tests: Control vs lvPPA
+t_age_lvppa <- t.test(control_data$Age, lvppa_data$Age)
+t_edu_lvppa <- t.test(control_data$Education, lvppa_data$Education)
+
+# T-tests: Control vs nfvPPA
+t_age_nfvppa <- t.test(control_data$Age, nfvppa_data$Age)
+t_edu_nfvppa <- t.test(control_data$Education, nfvppa_data$Education)
+
+# Show results
+list(
+  "Age: Control vs lvPPA" = t_age_lvppa,
+  "Education: Control vs lvPPA" = t_edu_lvppa,
+  "Age: Control vs nfvPPA" = t_age_nfvppa,
+  "Education: Control vs nfvPPA" = t_edu_nfvppa
+)
+```
+
+#count total participants
+```{r}
+#Check resulting Dx distribution
+table(matched_with_controls$Dx)
+```
+
+#how long is Grandfather_Duration per dx?
+```{r}
+matched_with_controls %>%
+  group_by(Dx) %>%
+  summarise(
+    n = sum(!is.na(Grandfather_Duration)),
+    mean = round(mean(Grandfather_Duration, na.rm = TRUE), 2),
+    sd   = round(sd(Grandfather_Duration, na.rm = TRUE), 2),
+    min  = round(min(Grandfather_Duration, na.rm = TRUE), 2),
+    max  = round(max(Grandfather_Duration, na.rm = TRUE), 2)
+  )
+```
+
+
+#Export dataframe
+```{r}
+write.csv(matched_with_controls, file = "", row.names = FALSE)
+```
+
+
+#prep variables for table 1
+```{r}
+matched_with_controls$Sex <- factor(matched_with_controls$Sex,
+                                    levels = c(1, 2),
+                                    labels = c("Male", "Female"))
+
+matched_with_controls <- matched_with_controls %>%
+  rename(Race = `Race (Simplified) (Labeled)`)
+
+matched_with_controls <- matched_with_controls %>%
+  mutate(
+    Race = if_else(Ethnicity == 1, "Hispanic/Latinx", Race, missing = Race)
+  )
+
+matched_with_controls <- matched_with_controls %>%
+  rename(RaceEthnicity = Race)
+
+matched_with_controls <- matched_with_controls %>%
+  rename(Handedness = `Hand (Labeled)`)
+
+```
+
+#check who is missing Education, MMSE or CDRbox
+```{r}
+missing_pidns_Age <- matched_with_controls %>%
+  filter(is.na(Age)) %>%
+  select(speaker_id)
+
+missing_pidns_Sex <- matched_with_controls %>%
+  filter(is.na(Sex)) %>%
+  select(speaker_id)
+
+missing_pidns_Edu <- matched_with_controls %>%
+  filter(is.na(Education)) %>%
+  select(speaker_id)
+
+missing_pidns_RaceEthnicity <- matched_with_controls %>%
+  filter(is.na(RaceEthnicity)) %>%
+  select(speaker_id)
+
+missing_pidns_Handedness <- matched_with_controls %>%
+  filter(is.na(Handedness)) %>%
+  select(speaker_id)
+
+missing_pidns_MMSE <- matched_with_controls %>%
+  filter(is.na(MMSETot)) %>%
+  select(speaker_id)
+
+missing_pidns_CDR <- matched_with_controls %>%
+  filter(is.na(CDRBox)) %>%
+  select(speaker_id)
+
+# View the list
+missing_pidns_Age #0
+missing_pidns_Sex #0
+missing_pidns_Edu #4
+missing_pidns_RaceEthnicity #0
+missing_pidns_Handedness #5
+missing_pidns_MMSE #15
+missing_pidns_CDR #0
+```
+
+
+#Sum for global MSE 
+```{r}
+matched_with_controls <- matched_with_controls %>%
+  mutate(
+    MSE_Global = MSEAOSR + MSEDR
+  )
+```
+
+
+#ANCOVA for each dependent variable separately (excluding ‘word repetition’, ‘word pauses’ due to low presence)
+#Interpretation: difference between groups on each feature
+```{r}
+# List of dependent variables
+dep_vars <- c("phn_insertion_per_phoneme", "phn_replacement_per_phoneme",	"phn_repetition_per_phoneme",	"phn_missing_per_phoneme",	"phn_prolongation_per_phoneme",	"word_insertion_per_word",	"word_replacement_per_word",		"word_missing_per_word")
+
+# Fit ANCOVA models and store results
+ancova_results <- lapply(dep_vars, function(dv) {
+  formula <- as.formula(paste(dv, "~ Age + Education + severity + Dx"))
+  model <- lm(formula, data = matched_with_controls)
+  Anova(model, type = "III")
+})
+
+# Print results for each dependent variable
+names(ancova_results) <- dep_vars
+ancova_results
+
+```
+
+#export results in table
+```{r}
+# Extract only the Dx rows from the ANCOVA results and format for export
+dx_results <- do.call(rbind, lapply(seq_along(ancova_results), function(i) {
+  result <- as.data.frame(ancova_results[[i]])
+  dx_row <- result[rownames(result) == "Dx", , drop = FALSE]
+  dx_row$DV <- names(ancova_results)[i]
+  dx_row$Effect <- "Dx"
+  rownames(dx_row) <- NULL
+  dx_row[, c("DV", "Effect", "Sum Sq", "Df", "F value", "Pr(>F)")]
+}))
+
+# Rename columns for clarity
+colnames(dx_results) <- c("DV", "Effect", "Sum_Sq", "DF", "F_value", "p_value")
+
+# Round values
+dx_results <- dx_results %>%
+  mutate(
+    Sum_Sq = round(Sum_Sq, 2),
+    F_value = round(F_value, 2),
+    p_value = round(p_value, 3)
+  )
+
+# Export to CSV
+write.csv(dx_results, "R_ANCOVA_Dx_Effects_Only.csv", row.names = FALSE)
+```
+
+
+#Pairwise Comparisons of Dx per dependent variable
+#Interpretation: difference between nfvPPA and lvPPA on each feature
+```{r}
+# Run pairwise comparisons per dependent variable with FDR correction
+pairwise_results <- lapply(dep_vars, function(dv) {
+  formula <- as.formula(paste(dv, "~ Age + Education + severity + Dx"))
+  model <- lm(formula, data = matched_with_controls)
+  emm <- emmeans(model, "Dx",
+                 at = list(Age = mean(matched_with_controls$Age, na.rm = TRUE),
+                           Education = mean(matched_with_controls$Education, na.rm = TRUE),
+                           severity = mean(matched_with_controls$severity, na.rm = TRUE)))
+  
+  pairs(emm, adjust = "fdr")
+})
+
+# Name the results clearly
+names(pairwise_results) <- dep_vars
+
+# View the pairwise comparison tables
+pairwise_results
+```
+
+#export results to table
+```{r}
+# Combine and format the pairwise results
+pairwise_table <- do.call(rbind, lapply(seq_along(pairwise_results), function(i) {
+  comp <- as.data.frame(pairwise_results[[i]])
+  comp$DV <- names(pairwise_results)[i]
+  comp
+}))
+
+# Reorder and rename columns for clarity
+pairwise_table <- pairwise_table %>%
+  select(DV, contrast, estimate, SE, df, t.ratio, p.value) %>%
+  rename(
+    Contrast = contrast,
+    Estimate = estimate,
+    Std_Error = SE,
+    DF = df,
+    t_value = t.ratio,
+    p_value = p.value
+  )
+
+# Round values: 2 decimals for everything except p-value (3 decimals)
+pairwise_table <- pairwise_table %>%
+  mutate(
+    Estimate = round(Estimate, 3),
+    Std_Error = round(Std_Error, 3),
+    t_value = round(t_value, 2),
+    p_value = round(p_value, 3)
+  )
+
+# Export to CSV
+write.csv(pairwise_table, "R_Pairwise_Comparisons_by_DV.csv", row.names = FALSE)
+```
+
+
+# Create a vector of speech features (same as dep_vars)
+```{r}
+features <- c("phn_insertion_per_phoneme", "phn_replacement_per_phoneme",	"phn_repetition_per_phoneme",	"phn_missing_per_phoneme",	"phn_prolongation_per_phoneme",	"word_insertion_per_word",	"word_replacement_per_word",		"word_missing_per_word",	"word_pause_per_word", "word_repetition_per_word")
+```
+
+
+#histograms for all features to check distributions
+```{r}
+# Loop through each feature and generate histogram
+for (feature in features) {
+  p <- ggplot(matched_with_controls, aes(x = .data[[feature]])) +
+    geom_histogram(
+      bins = 30,
+      fill = "#377eb8",
+      color = "white"
+    ) +
+    theme_bw(base_size = 16) +
+    labs(
+      title = paste("Histogram of", feature),
+      x = feature,
+      y = "Count"
+    )
+
+  print(p)  # Display the plot (or use ggsave to save)
+}
+
+  ggsave(
+    filename = paste0("histogram_", feature, ".png"),
+    plot = p,
+    width = 6,
+    height = 4,
+    dpi = 300,
+    path = ""
+  )
+
+```
+
+#count how often each feature occurred
+```{r}
+# Create a named vector with counts of values > 0 for each feature
+feature_counts <- sapply(features, function(f) {
+  sum(matched_with_controls[[f]] > 0, na.rm = TRUE)
+})
+
+# Convert to data frame for easier viewing or export
+feature_counts_df <- data.frame(
+  Feature = names(feature_counts),
+  Count_Above_Zero = as.integer(feature_counts)
+)
+
+# View the table
+print(feature_counts_df)
+```
+
+#Boxplots per feature across Dx groups
+#boxplots with significance (no change in y-scale)
+```{r}
+# Make sure Dx is a factor with the correct order and labels
+matched_with_controls$Dx <- factor(matched_with_controls$Dx,
+                                  levels = c("Control", "lvPPA", "nfvPPA"),
+                                  labels = c("Control", "lvPPA", "nfvPPA"))
+
+# Define the group comparisons
+comparisons_list <- list(c("Control", "lvPPA"),
+                         c("Control", "nfvPPA"),
+                         c("lvPPA", "nfvPPA"))
+
+# Define descriptive y-axis labels
+feature_labels <- c(
+  "phn_insertion_per_phoneme"    = "Phoneme insertion",
+  "phn_replacement_per_phoneme"  = "Phoneme replacement",
+  "phn_repetition_per_phoneme"   = "Phoneme repetition",
+  "phn_missing_per_phoneme"      = "Phoneme deletion",
+  "phn_prolongation_per_phoneme" = "Phoneme prolongation",
+  "word_insertion_per_word"   = "Word insertion",
+  "word_replacement_per_word" = "Word replacement",
+  "word_missing_per_word"     = "Word deletion",
+  "word_pause_per_word"       = "Word pauses",
+  "word_repetition_per_word" = "Word repetition"
+)
+
+# Define custom fill colors for each group
+dx_colors <- c("Control" = "#FFE4B5",    # Moccasin
+               "lvPPA"   = "#4169E1",    # Royal Blue
+               "nfvPPA"  = "#8B0000")    # Dark Red
+
+
+# Loop through each feature and make/save boxplot with significance annotations
+for (feature in features) {
+  
+  # Determine 74% of the maximum value for this feature to place significance bars
+  y_max <- max(matched_with_controls[[feature]], na.rm = TRUE)
+  y_pos <- y_max * 0.74
+  
+  p <- ggplot(matched_with_controls, aes(x = Dx, y = .data[[feature]], fill = Dx)) +
+    geom_boxplot(notch = FALSE) +
+    scale_fill_manual(values = dx_colors) +
+    theme_bw() +
+    theme(
+      aspect.ratio = 1.35,
+      legend.position = "none",
+      axis.text.x = element_text(size = 20),
+      axis.text.y = element_text(size = 20),
+      axis.title.y = element_text(size = 20),
+      plot.margin = grid::unit(c(5, 0, 0, 0), "mm")
+    ) +
+    labs(x = "", y = feature_labels[feature]) +
+    geom_signif(
+      comparisons = comparisons_list,
+      step_increase = 0.08,
+      y_position = rep(y_pos, length(comparisons_list)),
+      map_signif_level = TRUE,
+      test = "t.test"
+    )
+
+  print(p)
+  
+  ggsave(
+    file = paste0("boxplot_", feature, ".tiff"),
+    plot = p,
+    height = 4.5,
+    width = 4,
+    dpi = 300,
+    path = ""
+  )
+}
+```
+
+#Boxplots for sum variables
+```{r}
+# Create vector of sum variables
+sum_features <- c("sum_phoneme", "sum_word", "sum_all")
+
+# Define y-axis labels for these variables
+sum_labels <- c(
+  sum_phoneme = "Total phoneme errors",
+  sum_word    = "Total word errors",
+  sum_all     = "Total speech errors"
+)
+
+# Loop through each sum variable and make/save boxplot
+for (feature in sum_features) {
+  p <- ggplot(matched_with_controls, aes(x = Dx, y = .data[[feature]], fill = Dx)) +
+    geom_boxplot(notch = FALSE) +
+    scale_fill_manual(values = dx_colors) +
+    theme_bw() +
+    theme(
+      aspect.ratio = 1.35,
+      legend.position = "none",
+      axis.text.x = element_text(size = 20),
+      axis.text.y = element_text(size = 20),
+      axis.title.y = element_text(size = 20),
+      plot.margin = grid::unit(c(5, 0, 0, 0), "mm")
+    ) +
+    labs(x = "", y = sum_labels[feature]) +
+    geom_signif(comparisons = comparisons_list,
+                step_increase = 0.1,
+                map_signif_level = TRUE,
+                test = "t.test")  # or replace with exact values if available
+
+  print(p)
+
+  ggsave(
+    file = paste0("boxplot_", feature, ".tiff"),
+    plot = p,
+    height = 4.5,
+    width = 4,
+    dpi = 300,
+    path = ""
+  )
+}
+```
+
+
+#Scatterplot metrics with MSE AOS and dysarthria ratings
+#ONLY IN NON-FLUENT PPA INDIVIDUALS who do not have 0 on both scores (other groups all score 0 on these ratings)
+```{r}
+nfv_data <- matched_with_controls %>%
+  filter(Dx == "nfvPPA", MSE_Global != 0)
+```
+
+#create plot
+```{r}
+# Select and rename the desired variables for plotting
+nfv_plotdata <- nfv_data %>%
+  select(MSE_Global, MSEAOSR, MSEDR,
+         phn_insertion_per_phoneme, phn_replacement_per_phoneme,	phn_repetition_per_phoneme,	phn_missing_per_phoneme,	phn_prolongation_per_phoneme,	word_insertion_per_word,	word_replacement_per_word,		word_missing_per_word) %>%
+  rename(
+    "MSE Global"      = MSE_Global,
+    "MSE Apraxia"     = MSEAOSR,
+    "MSE Dysarthria"  = MSEDR,
+    "Ph insertion"    = phn_insertion_per_phoneme,
+    "Ph replacement"  = phn_replacement_per_phoneme,
+    "Ph repetition"   = phn_repetition_per_phoneme,
+    "Ph deletion"     = phn_missing_per_phoneme,
+    "Ph prolongation" = phn_prolongation_per_phoneme,
+    "Wrd insertion"   = word_insertion_per_word,
+    "Wrd replacement" = word_replacement_per_word,
+    "Wrd deletion"    = word_missing_per_word,
+  )
+
+# Remove rows with any missing data 
+nfv_plotdata <- na.omit(nfv_plotdata)
+
+
+p <- ggpairs(nfv_plotdata,
+             upper = list(continuous = wrap("cor", size = 10)),
+             diag = list(continuous = wrap("barDiag", bins = 15))
+             ) +
+  theme_bw(base_size = 20)
+
+# Loop over each panel and update axis label formatting
+for(i in 1:p$nrow) {
+  for(j in 1:p$ncol) {
+    p[i, j] <- p[i, j] + 
+      scale_x_continuous(labels = function(x) sub("^0\\.", ".", x)) +
+      scale_y_continuous(labels = function(x) sub("^0\\.", ".", x))
+  }
+}
+
+# Save the plot
+ggsave(
+  filename = "Scatterplots_nfvPPA.tiff",
+  plot = p,
+  height = 22,
+  width = 22,
+  dpi = 300,
+  path = ""
+)
+```
+
+#get explicit p values for reporting in text
+```{r}
+rc <- rcorr(as.matrix(nfv_plotdata), type = "pearson")
+rc$r   # correlation matrix
+rc$P   # p-value matrix
+
+p_fmt <- matrix(
+  format.pval(rc$P, digits = 3, eps = 1e-4, scientific = FALSE),
+  nrow = nrow(rc$P), dimnames = dimnames(rc$P)
+)
+print(p_fmt)
+```
+
+
+# Scatterplot of MSE Global vs Phoneme insertion
+```{r}
+
+p <- ggplot(nfv_data, aes(x = MSE_Global, y = phn_insertion_per_phoneme)) +
+  geom_point(alpha = 0.7, color = "#4169E1", size = 2.5) +
+  geom_smooth(method = "lm", se = FALSE, color = "black", linetype = "dashed") +
+  labs(
+    x = "MSE Global",
+    y = "Phoneme insertion"
+  ) +
+  theme_bw() +
+  theme(
+    axis.text = element_text(size = 12),
+    axis.title = element_text(size = 14),
+    plot.title = element_text(size = 16, hjust = 0.5)
+  )
+
+# Save the plot
+ggsave(
+  filename = "Scatterplot_nfvPPA_example.tiff",
+  plot = p,
+  height = 4,
+  width = 4,
+  dpi = 300,
+  path = ""
+)
+```
+
+
+
+###############################################################################################################################################################
+###MACHINE LEARNING MODELS
+
+###analyses for classification analyses
+```{r}
+df_filtered <- matched_with_controls %>%
+  filter(Dx %in% c("nfvPPA", "lvPPA")) %>%
+  
+  mutate(Dx_bi = Dx)
+
+table(df_filtered$Dx)
+
+```
+
+
+# ------------------ Step 1: Prepare Data------------------
+
+```{r}
+set.seed(140)
+
+#no word pauses included
+features <- c("phn_insertion_per_phoneme", "phn_replacement_per_phoneme",	"phn_repetition_per_phoneme",	"phn_missing_per_phoneme",	"phn_prolongation_per_phoneme",	"word_insertion_per_word",	"word_replacement_per_word",		"word_missing_per_word")
+
+# Subset and clean data
+model_data <- df_filtered %>%
+  select(all_of(features), Dx_bi) %>%
+  filter(!is.na(Dx_bi))
+
+model_data$Dx_bi <- factor(model_data$Dx_bi, levels = c("nfvPPA", "lvPPA"))
+
+
+table(model_data$Dx_bi)
+
+# Rename features for plotting
+feature_labels <- c(
+    "phn_insertion_per_phoneme" = "Ph insertion" ,
+    "phn_replacement_per_phoneme" = "Ph replacement" ,
+    "phn_repetition_per_phoneme" = "Ph repetition",
+    "phn_missing_per_phoneme" = "Ph deletion" ,
+    "phn_prolongation_per_phoneme" =  "Ph prolongation",
+    "word_insertion_per_word" = "Wrd insertion",
+    "word_replacement_per_word" = "Wrd replacement",
+    "word_missing_per_word" =  "Wrd deletion"
+)
+```
+
+# ------------------ Step 2: Train/Test Split ------------------
+# ------------------ Step 3: Repeated 5-fold CV ------------------
+```{r}
+train_index <- createDataPartition(model_data$Dx_bi, p = 0.65, list = FALSE)
+train_data <- model_data[train_index, ]
+test_data  <- model_data[-train_index, ]
+
+# ------------------ Step 2.5: Remove rows with missing values ------------------
+train_data <- train_data %>% filter(complete.cases(.))
+test_data  <- test_data %>% filter(complete.cases(.))
+
+ctrl <- trainControl(
+  method = "repeatedcv",
+  number = 5,
+  repeats = 3,
+  classProbs = TRUE,
+  savePredictions = "final",
+  summaryFunction = twoClassSummary
+)
+
+
+```
+
+# ------------------ Step 4: Train Models ------------------
+```{r}
+# Random Forest
+rf_model <- train(Dx_bi ~ ., data = train_data, method = "ranger", 
+                  metric = "ROC", trControl = ctrl, importance = "impurity")
+
+# XGBoost
+xgb_model <- train(Dx_bi ~ ., data = train_data, method = "xgbTree", 
+                   metric = "ROC", trControl = ctrl)
+```
+
+# ------------------ Step 5: Predict on Test Set ------------------
+```{r}
+pos_class <- levels(test_data$Dx_bi)[2]
+
+probs <- list(
+  RF       = predict(rf_model, newdata = test_data, type = "prob"),
+  XGBoost  = predict(xgb_model, newdata = test_data, type = "prob")
+)
+```
+
+# ------------------ Step 6: Compute ROC and AUC with CI ------------------
+```{r}
+rocs <- lapply(probs, function(p) roc(test_data$Dx_bi, p[[pos_class]], levels = rev(levels(test_data$Dx_bi))))
+aucs <- lapply(rocs, auc)
+cis  <- lapply(rocs, ci.auc)
+```
+
+# ------------------ Step 7: Plot Combined ROC ------------------
+#ROC curves with Random Forest and XGBoost
+```{r}
+# Define color and label for both models
+label_map <- c(RF = "Random Forest", XGBoost = "XGBoost")
+cols <- c(RF = "#1c61b6", XGBoost = "#D55E00")
+
+# Plot ROC curve for XGBoost first to initialize the plot
+plot(rocs$XGBoost, col = cols["XGBoost"], legacy.axes = TRUE, percent = TRUE,
+     main = "ROC Curve (Features Only)", lwd = 2)
+
+# Add RF ROC curve
+lines(rocs$RF, col = cols["RF"], lwd = 2)
+
+# Create legend labels with AUC and CI for both models
+legend_labels <- c(
+  sprintf("%s (AUC = %.3f [%.3f–%.3f])", label_map["RF"], aucs$RF, round(cis$RF[1], 3), round(cis$RF[3], 3)),
+  sprintf("%s (AUC = %.3f [%.3f–%.3f])", label_map["XGBoost"], aucs$XGBoost, round(cis$XGBoost[1], 3), round(cis$XGBoost[3], 3))
+)
+
+# Add legend
+legend("bottomright", legend = legend_labels, col = cols[c("RF", "XGBoost")], lwd = 2, cex = 0.85)
+
+# Save to file
+roc_path <- ""
+
+tiff(roc_path, width = 6, height = 6, units = "in", res = 300)
+plot(rocs$RF, col = cols["RF"], legacy.axes = TRUE, percent = TRUE,
+     main = "ROC Curve (Features Only)", lwd = 2)
+plot(rocs$XGBoost, add = TRUE, col = cols["XGBoost"], lwd = 2)
+legend("bottomright", legend = legend_labels, col = cols, lwd = 2, cex = 0.85)
+dev.off()
+
+```
+
+
+
+
+
+
+####add covariates into ML models.
+
+#Run ML models just based on Age, Education, severity
+```{r}
+# ------------------ Step 1: Create Model Dataset ------------------
+features_demo <- c("Age", "Education", "severity")
+
+model_data_demo <- df_filtered %>%
+  select(all_of(features_demo), Dx_bi) %>%
+  filter(!is.na(Dx_bi))
+
+model_data_demo$Dx_bi <- factor(model_data_demo$Dx_bi, levels = c("nfvPPA", "lvPPA"))
+
+
+table(model_data_demo$Dx_bi)
+
+
+# ------------------ Step 2: Train/Test Split ------------------
+set.seed(140)
+train_index <- createDataPartition(model_data_demo$Dx_bi, p = 0.65, list = FALSE)
+train_data <- model_data_demo[train_index, ]
+test_data  <- model_data_demo[-train_index, ]
+
+# ------------------ Step 2.5: Remove rows with missing values ------------------
+train_data <- train_data %>% filter(complete.cases(.))
+test_data  <- test_data %>% filter(complete.cases(.))
+
+# ------------------ Step 3: Repeated 5-fold Cross-Validation ------------------
+ctrl <- trainControl(
+  method = "repeatedcv",
+  number = 5,
+  repeats = 3,
+  classProbs = TRUE,
+  savePredictions = "final",
+  summaryFunction = twoClassSummary
+)
+
+# ------------------ Step 4: Train Models ------------------
+
+rf_model <- train(Dx_bi ~ ., data = train_data, method = "ranger",
+                  metric = "ROC", trControl = ctrl, importance = "impurity")
+
+xgb_model <- train(Dx_bi ~ ., data = train_data, method = "xgbTree",
+                   metric = "ROC", trControl = ctrl)
+
+# ------------------ Step 5: Predict on Test Set ------------------
+pos_class <- levels(test_data$Dx_bi)[2]
+
+probs <- list(
+  RF       = predict(rf_model, newdata = test_data, type = "prob"),
+  XGBoost  = predict(xgb_model, newdata = test_data, type = "prob")
+)
+
+# ------------------ Step 6: Compute ROC and AUC with CI ------------------
+rocs <- lapply(probs, function(p) roc(test_data$Dx_bi, p[[pos_class]], levels = rev(levels(test_data$Dx_bi))))
+aucs <- lapply(rocs, auc)
+cis  <- lapply(rocs, ci.auc)
+
+rocs
+
+# ------------------ Step 7: Plot Combined ROC ------------------
+
+# Define colors for only Random Forest and XGBoost
+cols <- c(RF = "#1c61b6", XGBoost = "#D55E00")
+
+# Define label mapping for the legend
+label_map <- c(RF = "Random Forest", XGBoost = "XGBoost")
+
+# Create legend labels with AUC and 95% CI
+legend_labels <- sapply(names(cols), function(name) {
+  ci_vals <- round(cis[[name]], 3)
+  sprintf("%s (AUC = %.3f [%.3f–%.3f])", label_map[name], aucs[[name]], ci_vals[1], ci_vals[3])
+})
+
+# Save ROC plot to file
+tiff("",
+     width = 6, height = 6, units = "in", res = 300)
+
+# Plot ROC for Random Forest
+plot(rocs$RF, col = cols["RF"], legacy.axes = TRUE, percent = TRUE,
+     main = "ROC Curves (Age, Education, severity)", lwd = 2)
+
+# Add ROC for XGBoost
+plot(rocs$XGBoost, add = TRUE, col = cols["XGBoost"], lwd = 2)
+
+# Add legend
+legend("bottomright", legend = legend_labels, col = cols, lwd = 2, cex = 0.85)
+
+# Close file
+dev.off()
+
+
+```
+
+
+
+#combined RF and XGBoost models with features and demographics
+```{r}
+
+# ------------------ Step 1: Define Features ------------------
+features_all <- c("Age", "Education", "severity",
+                  "phn_insertion_per_phoneme", "phn_replacement_per_phoneme", 
+                  "phn_repetition_per_phoneme", "phn_missing_per_phoneme", 
+                  "phn_prolongation_per_phoneme", "word_insertion_per_word", 
+                  "word_replacement_per_word", "word_missing_per_word")
+
+# ------------------ Step 2: Create Model Dataset ------------------
+model_data_all <- df_filtered %>%
+  select(all_of(features_all), Dx_bi) %>%
+  filter(!is.na(Dx_bi)) %>%
+  filter(complete.cases(.))
+
+model_data_all$Dx_bi <- factor(model_data_all$Dx_bi, levels = c("nfvPPA", "lvPPA"))
+
+
+
+
+
+# ------------------ Step 3: Train/Test Split ------------------
+
+set.seed(140)
+train_index <- createDataPartition(model_data_all$Dx_bi, p = 0.65, list = FALSE)
+train_data <- model_data_all[train_index, ]
+test_data  <- model_data_all[-train_index, ]
+
+# ------------------ Step 4: Repeated 5-fold Cross-Validation ------------------
+ctrl <- trainControl(
+  method = "repeatedcv",
+  number = 5,
+  repeats = 3,
+  classProbs = TRUE,
+  savePredictions = "final",
+  summaryFunction = twoClassSummary
+)
+
+# ------------------ Step 5: Train Models ------------------
+rf_model <- train(Dx_bi ~ ., data = train_data, method = "ranger",
+                  metric = "ROC", trControl = ctrl, importance = "impurity")
+
+xgb_model <- train(Dx_bi ~ ., data = train_data, method = "xgbTree",
+                   metric = "ROC", trControl = ctrl)
+
+# ------------------ Step 6: Predict on Test Set ------------------
+pos_class <- levels(test_data$Dx_bi)[2]
+
+probs <- list(
+  RF       = predict(rf_model, newdata = test_data, type = "prob"),
+  XGBoost  = predict(xgb_model, newdata = test_data, type = "prob")
+)
+
+# ------------------ Step 7: Compute ROC and AUC with CI ------------------
+rocs <- lapply(probs, function(p) roc(test_data$Dx_bi, p[[pos_class]], levels = rev(levels(test_data$Dx_bi))))
+aucs <- lapply(rocs, auc)
+cis  <- lapply(rocs, ci.auc)
+
+rocs
+
+# ------------------ Step 8: Plot Combined ROC ------------------
+# Define color for XGBoost and RF only
+cols <- c(RF = "#1c61b6", XGBoost = "#D55E00")
+
+
+# Define label mapping for the legend
+label_map <- c(RF = "Random Forest", XGBoost = "XGBoost")
+
+# Create legend labels with AUC and 95% CI
+legend_labels <- sapply(names(cols), function(name) {
+  ci_vals <- round(cis[[name]], 3)
+  sprintf("%s (AUC = %.3f [%.3f–%.3f])", label_map[name], aucs[[name]], ci_vals[1], ci_vals[3])
+})
+
+
+# Save ROC plot for XGBoost and RF only
+tiff("", 
+     width = 6, height = 6, units = "in", res = 300)
+
+# Plot RF first
+plot(rocs$RF, col = cols["RF"], legacy.axes = TRUE, percent = TRUE,
+     main = "ROC Curve (Features + Demographics)", lwd = 2)
+
+# Then add XGBoost
+plot(rocs$XGBoost, add = TRUE, col = cols["XGBoost"], lwd = 2)
+
+# Then add full legend
+legend("bottomright", legend = legend_labels, col = cols, lwd = 2, cex = 0.85)
+
+
+
+
+dev.off()
+
+```
